@@ -166,6 +166,14 @@ table.res td.tot{font-weight:900;color:var(--gold)}
 .votes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .votes li{display:flex;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.08);font-weight:700}
 .votes .yes{color:#9be7a5}.votes .no{color:#ffab9e}.votes .wait{opacity:.6;font-weight:600}
+.stuckbtn{width:auto;padding:0 12px;font-size:14px;font-weight:800;white-space:nowrap}
+.stuckbtn.on{background:var(--gold);color:#221c05}
+.chip.stuck{box-shadow:inset 0 0 0 2px var(--gold)}
+.chip .stk{grid-column:1/3;font-size:10px;font-weight:800;color:var(--gold);letter-spacing:.06em}
+#nertzBtn{position:fixed;left:50%;top:40%;z-index:45;border:0;border-radius:20px;padding:14px 46px;font-size:34px;font-weight:900;letter-spacing:.04em;background:var(--gold);color:#221c05;box-shadow:0 6px 0 #b8901a,0 14px 34px rgba(0,0,0,.55);transform:translate(-50%,-50%);animation:nz 1s ease-in-out infinite;touch-action:manipulation}
+#nertzBtn small{display:block;font-size:12px;font-weight:800;letter-spacing:0;opacity:.75;margin-top:2px}
+@keyframes nz{0%,100%{transform:translate(-50%,-50%) scale(1)}50%{transform:translate(-50%,-50%) scale(1.08)}}
+#nertzBtn:disabled{animation:none;opacity:.7}
 #rotate{position:fixed;inset:0;background:#0d4a33;z-index:90;display:none;align-items:center;justify-content:center;text-align:center;padding:20px;font-size:20px;font-weight:800}
 @media (orientation:landscape) and (max-height:500px){body.ingame #rotate{display:flex}}
 </style>
@@ -189,10 +197,11 @@ table.res td.tot{font-weight:900;color:var(--gold)}
       <summary>How to play</summary>
       <ul>
         <li><b>No turns.</b> Everyone plays their own deck at the same time.</li>
-        <li><b>Goal:</b> empty your 13-card <b>Nerts pile</b>. The first player to do it ends the round.</li>
+        <li><b>Goal:</b> empty your 13-card <b>Nerts pile</b>, then tap <b>NERTZ!</b> to end the round. You can keep playing cards to the center before you tap it, but someone else might beat you to it.</li>
         <li><b>The center is shared.</b> Any Ace starts a pile, then anyone builds it up by suit to King. Fastest finger wins the spot.</li>
         <li><b>Your 4 work piles</b> build down in alternating colors (red 7 on black 8). Any card can go in an empty one, and you can move stacks between them.</li>
         <li><b>Tap your stock</b> to flip 3 cards. Only the top one is playable.</li>
+        <li><b>Stuck?</b> If nobody can move, everyone taps <b>Stuck?</b>. Once all players have tapped it, everyone's top stock card goes to the bottom so new cards come up. Making any move takes your vote back.</li>
         <li><b>Tap a card</b> to auto-play it (center first), or <b>drag</b> it where you want it.</li>
         <li><b>Scoring:</b> +1 for every card you got into the center, −2 for every card left in your Nerts pile. Play to a target score, or keep a running score with no end.</li>
         <li><b>Saved games:</b> every game has a 4-letter code. Enter it later to pick up with the same scores. Scores only reset to 0 if everyone in the game agrees.</li>
@@ -228,6 +237,7 @@ table.res td.tot{font-weight:900;color:var(--gold)}
   <header id="topbar">
     <button id="menuBtn" class="iconbtn" aria-label="Menu">☰</button>
     <div id="chips"></div>
+    <button id="stuckBtn" class="iconbtn stuckbtn hidden" type="button">Stuck?</button>
   </header>
   <div id="center" data-drop="found"><div id="piles"></div><div id="centerHint">Center piles go here. Play any Ace to start one.</div></div>
   <div id="mine">
@@ -248,6 +258,7 @@ table.res td.tot{font-weight:900;color:var(--gold)}
 <div id="modal" class="hidden"></div>
 <div id="netbar" class="hidden"></div>
 <div id="toast"></div>
+<button id="nertzBtn" class="hidden" type="button">NERTZ!<small>Tap to end the round</small></button>
 <div id="rotate">Turn your phone upright to play 🙂</div>
 
 <script>
@@ -317,12 +328,16 @@ class PlayerGame{
     if(!this.stock.length){
       if(!this.waste.length)return false;
       this.stock=this.waste.reverse();this.waste=[];this.shown=0;
-      if(this.stock.length>1)this.stock.unshift(this.stock.pop()); // rotate one card so the next pass is different
       return 'recycle';
     }
     const n=Math.min(3,this.stock.length);
     for(let i=0;i<n;i++)this.waste.push(this.stock.pop());
     this.shown=n;return 'flip';
+  }
+  unstick(){
+    if(!this.stock.length){if(!this.waste.length||this.locked.has('w'))return false;this.stock=this.waste.reverse();this.waste=[];this.shown=0;}
+    if(this.stock.length>1)this.stock.unshift(this.stock.pop());
+    return true;
   }
   srcKey(src){return src.k==='p'?'p'+src.p:src.k;}
   cardsAt(src){
@@ -353,13 +368,15 @@ class PlayerGame{
 
 /* ---------- bots (run on the host) ---------- */
 class Bot{
-  constructor(h,p,level){this.h=h;this.p=p;this.level=level;this.g=new PlayerGame(p.seat);this.t=null;}
-  start(delay){this.stop();this.g=new PlayerGame(this.p.seat);this.g.deal();this.t=setTimeout(()=>this.tick(),delay+this.iv());}
-  stop(){clearTimeout(this.t);this.t=null;}
+  constructor(h,p,level){this.h=h;this.p=p;this.level=level;this.g=new PlayerGame(p.seat);this.t=null;this.idle=0;}
+  start(delay){this.stop();this.idle=0;this.g=new PlayerGame(this.p.seat);this.g.deal();this.t=setTimeout(()=>this.tick(),delay+this.iv());}
+  stop(){clearTimeout(this.t);clearTimeout(this.callT);this.t=null;this.callT=null;}
   iv(){return (BOT_SPEED[this.level]||1050)*(0.7+Math.random()*0.6)*SPEED_MULT;}
   tick(){
     if(this.h.phase!=='playing'||!this.p.active)return;
-    try{this.act();}catch(e){console.error(e);}
+    let moved=false;try{moved=this.act()!=='flip';}catch(e){console.error(e);}
+    if(moved){this.idle=0;if(this.p.stuck)this.h.setStuck(this.p,false);}
+    else if(++this.idle>Math.ceil((this.g.stock.length+this.g.waste.length)/3)+2&&!this.p.stuck)this.h.setStuck(this.p,true);
     if(this.h.phase==='playing')this.t=setTimeout(()=>this.tick(),this.iv());
   }
   act(){
@@ -376,9 +393,12 @@ class Bot{
     }
     const wt=g.cardsAt({k:'w'});
     if(wt.length&&Math.random()<.6)for(let p=0;p<4;p++)if(g.work[p].length&&g.canStack(wt,p)){g.moveToWork({k:'w'},p);return;}
-    g.flip();
+    g.flip();return 'flip';
   }
-  counted(){this.p.left=this.g.nerts.length;this.h.schedPlayers();if(this.p.left===0)this.h.endRound(this.p.id);}
+  counted(){
+    this.p.left=this.g.nerts.length;this.h.schedPlayers();
+    if(this.p.left===0&&!this.callT){const d=({easy:1800,medium:1100,hard:600}[this.level]||1100)*SPEED_MULT;this.callT=setTimeout(()=>{this.callT=null;if(this.h.phase==='playing'&&this.p.active)this.h.endRound(this.p.id);},d);}
+  }
 }
 
 /* ---------- networking library ---------- */
@@ -473,7 +493,7 @@ class Host{
   mkPlayer(id,name,kind,seat){
     const used=new Set(this.players.map(p=>p.seat));
     if(seat==null||used.has(seat)){seat=0;while(used.has(seat))seat++;}
-    const p={id,name,kind,seat,score:0,wins:0,played:0,left:13,active:false,connected:true,cards:[],deliver:null,conn:null,sid:null,seen:Date.now(),bot:null,level:null};
+    const p={id,name,kind,seat,score:0,wins:0,played:0,left:13,active:false,stuck:false,connected:true,cards:[],deliver:null,conn:null,sid:null,seen:Date.now(),bot:null,level:null};
     this.players.push(p);return p;
   }
   applyRecord(rec){
@@ -510,6 +530,7 @@ class Host{
     if(this.proposal&&this.proposal.voters.includes(p.id)){this.proposal=null;this.broadcast({t:'note',text:p.name+' left, so the reset vote was cancelled.'});}
     if(this.phase==='lobby'&&p.score===0&&p.wins===0)this.players=this.players.filter(x=>x!==p);
     if(this.phase==='ending'&&this.finals){this.finals.add(p.id);this.checkFinals();}
+    if(this.phase==='playing')this.checkStuck();
     this.touch(false);this.pushState();
   }
   onConn(conn){
@@ -580,7 +601,18 @@ class Host{
     if(target!=null)this.target=TARGETS.includes(+target)?+target:100;
     this.touch(true);this.pushState();
   }
-  pub(){return this.players.map(p=>({id:p.id,name:p.name,seat:p.seat,kind:p.kind,score:p.score,wins:p.wins,left:p.left,played:p.played,active:p.active,connected:p.connected,level:p.level}));}
+  pub(){return this.players.map(p=>({id:p.id,name:p.name,seat:p.seat,kind:p.kind,score:p.score,wins:p.wins,left:p.left,played:p.played,active:p.active,connected:p.connected,level:p.level,stuck:p.stuck}));}
+  setStuck(p,on){
+    if(this.phase!=='playing'||!p.active||p.stuck===!!on)return;
+    p.stuck=!!on;this.schedPlayers();if(on)this.checkStuck();
+  }
+  checkStuck(){
+    if(this.phase!=='playing')return;
+    const need=this.players.filter(x=>x.active&&x.connected);
+    if(!need.length||!need.every(x=>x.stuck))return;
+    for(const x of this.players){x.stuck=false;if(x.bot&&x.active){x.bot.g.unstick();x.bot.idle=0;}}
+    this.broadcast({t:'unstick'});this.pushPlayers();
+  }
   snap(){
     const pr=this.proposal;
     return {phase:this.phase,round:this.round,mode:this.mode,target:this.target,piles:this.piles,players:this.pub(),code:this.code,online:this.online,
@@ -599,7 +631,9 @@ class Host{
     const p=this.players.find(x=>x.id===id);if(!p||!m)return;
     switch(m.t){
       case 'play':{const ok=this.play(p,m.c);p.deliver&&p.deliver({t:'ack',q:m.q|0,ok});break;}
-      case 'count':if(this.phase==='playing'&&p.active){p.left=clampInt(m.n,0,13);this.schedPlayers();if(p.left===0)this.endRound(p.id);}break;
+      case 'count':if(this.phase==='playing'&&p.active){p.left=clampInt(m.n,0,13);this.schedPlayers();}break;
+      case 'stuck':this.setStuck(p,m.on===true);break;
+      case 'nertz':if(this.phase==='playing'&&p.active&&p.left===0)this.endRound(p.id);break;
       case 'final':if(this.phase==='ending'&&p.active&&this.finals){p.left=clampInt(m.n,0,13);this.finals.add(p.id);this.checkFinals();}break;
       case 'propose':this.propose(p);break;
       case 'vote':this.vote(p,m.yes===true);break;
@@ -649,7 +683,7 @@ class Host{
     if(!this.players.some(p=>p.connected))return;
     if(this.matchOver){for(const p of this.players)p.score=0;this.matchOver=false;this.winners=[];this.round=0;}
     this.round++;this.phase='playing';this.piles=[];this.playedIds.clear();this.lastResults=null;this.nertsBy=null;
-    for(const p of this.players){p.active=p.connected;p.played=0;p.left=13;p.cards=[];}
+    for(const p of this.players){p.active=p.connected;p.played=0;p.left=13;p.cards=[];p.stuck=false;}
     const cd=3000;this.goAt=Date.now()+cd-400;
     this.touch(false);
     this.broadcast({t:'start',round:this.round,players:this.pub(),target:this.target,mode:this.mode,cd});
@@ -755,7 +789,7 @@ class Link{
 function cleanPiles(a){return Array.isArray(a)?a.slice(0,64).map(p=>({s:clampInt(p&&p.s,0,3),r:clampInt(p&&p.r,1,13),o:clampInt(p&&p.o,0,7)})):[];}
 function cleanPlayers(a){
   if(!Array.isArray(a))return [];
-  return a.slice(0,MAX_PLAYERS).map(p=>({id:cleanId(p&&p.id)||'x',name:cleanName(p&&p.name)||'Player',seat:clampInt(p&&p.seat,0,7),kind:['local','remote','bot'].includes(p&&p.kind)?p.kind:'remote',score:clampInt(p&&p.score,-99999,99999),wins:clampInt(p&&p.wins,0,9999),left:clampInt(p&&p.left,0,13),played:clampInt(p&&p.played,0,52),active:!!(p&&p.active),connected:!!(p&&p.connected),level:['easy','medium','hard'].includes(p&&p.level)?p.level:null}));
+  return a.slice(0,MAX_PLAYERS).map(p=>({id:cleanId(p&&p.id)||'x',name:cleanName(p&&p.name)||'Player',seat:clampInt(p&&p.seat,0,7),kind:['local','remote','bot'].includes(p&&p.kind)?p.kind:'remote',score:clampInt(p&&p.score,-99999,99999),wins:clampInt(p&&p.wins,0,9999),left:clampInt(p&&p.left,0,13),played:clampInt(p&&p.played,0,52),active:!!(p&&p.active),connected:!!(p&&p.connected),stuck:!!(p&&p.stuck),level:['easy','medium','hard'].includes(p&&p.level)?p.level:null}));
 }
 function cleanResults(r){
   if(!r||typeof r!=='object')return null;
@@ -802,7 +836,7 @@ class Client{
       case 'players':this.players=cleanPlayers(m.players);UI.players();break;
       case 'start':{
         this.players=cleanPlayers(m.players);this.round=clampInt(m.round,0,1e6);this.target=TARGETS.includes(+m.target)?+m.target:100;this.mode=m.mode==='endless'?'endless':'race';
-        this.phase='playing';this.piles=[];this.results=null;this.pending.clear();this.proposal=null;this.matchOver=false;
+        this.phase='playing';this.piles=[];this.results=null;this.pending.clear();this.proposal=null;this.matchOver=false;this.called=false;this.stuck=false;
         const me=this.mine;
         if(me&&me.active){this.game=new PlayerGame(me.seat);this.game.deal();this.gameRound=this.round;}else this.game=null;
         this.goAt=Date.now()+clampInt(m.cd,0,10000);
@@ -815,12 +849,19 @@ class Client{
           const me=this.mine;if(this.game&&me&&me.active)this.send({t:'final',n:this.game.nerts.length});
           UI.stop(cleanId(m.by)||null);UI.mine();
         }break;
+      case 'unstick':
+        if(this.game&&this.phase==='playing')this.game.unstick();
+        this.stuck=false;sfx.flip();buzz(20);UI.mine();
+        toast('Everyone was stuck, so everyone moved the top card of their stock to the bottom.');break;
       case 'note':toast(String(m.text||'').slice(0,200));break;
       case 'kicked':UI.ended('The host removed you from the game.');break;
       case 'bye':if(!this.isHost)UI.ended('The host left the game.',this.record?this.code:null);break;
       case 'full':UI.ended(friendly({type:'full'}));break;
     }
   }
+  toggleStuck(){if(!this.canAct())return;this.stuck=!this.stuck;this.send({t:'stuck',on:this.stuck});UI.stuckBtn();}
+  clearStuck(){if(this.stuck){this.stuck=false;this.send({t:'stuck',on:false});UI.stuckBtn();}}
+  callNertz(){if(this.canAct()&&this.game.nerts.length===0&&!this.called){this.called=true;this.send({t:'count',n:0});this.send({t:'nertz'});UI.nertzBtn();}}
   propose(){this.send({t:'propose'});}
   vote(yes){this.send({t:'vote',yes:!!yes});}
   unpropose(){this.send({t:'unpropose'});}
@@ -851,12 +892,12 @@ class Client{
       const top=g.cardsAt(pd.src)[0];
       if(top&&top.s===pd.card.s&&top.r===pd.card.r)g.take(pd.src);
       if(pd.src.k==='n'&&this.phase==='playing')this.sendCount();
-      sfx.good();
+      this.clearStuck();sfx.good();
     }else{sfx.bad();UI.shakeNext=pd.key;}
     UI.mine();
   }
   sendCount(){if(this.game)this.send({t:'count',n:this.game.nerts.length});}
-  afterLocal(src){if(src.k==='n')this.sendCount();sfx.move();UI.mine();}
+  afterLocal(src){if(src.k==='n')this.sendCount();this.clearStuck();sfx.move();UI.mine();}
   autoMove(src){
     const g=this.game;if(!this.canAct())return;
     const cards=g.cardsAt(src);if(!cards.length)return;
@@ -880,6 +921,7 @@ const UI={
   cw:70,ch:98,off:24,shakeNext:null,shakeIdx:null,dirty:false,stopAt:0,resT:null,modalKind:null,
   show(id){
     for(const s of ['home','lobby','game'])$('#'+s).classList.toggle('hidden',s!==id);
+    if(id!=='game')$('#nertzBtn').classList.add('hidden');
     document.body.classList.toggle('ingame',id==='game');
     if(id==='home')this.savedList();
   },
@@ -917,6 +959,7 @@ const UI={
   players(){
     if(!client)return;
     if(client.phase==='lobby'){this.lobby();return;}
+    this.stuckBtn();
     const box=$('#chips');
     box.replaceChildren(...client.players.filter(p=>p.connected||p.active).map(p=>{
       const d=el('div','chip'+(p.id===client.me?' me':'')+(!p.connected?' off':''));
@@ -924,6 +967,7 @@ const UI={
       d.append(el('b',null,(p.kind==='bot'?'🤖 ':'')+p.name+(p.id===client.me?' (you)':'')));
       const l=el('span','left',p.active?String(p.left):'–');l.append(el('small',null,'left'));
       d.append(l,el('em',null,p.score+' pts'));
+      if(p.stuck&&client.phase==='playing'){d.classList.add('stuck');d.append(el('span','stk','STUCK'));}
       return d;
     }));
   },
@@ -972,6 +1016,7 @@ const UI={
       if(!pile.length)col.append(el('div','empty'));
       pile.forEach((c,i)=>{const e=this.cardEl(c,(i===pile.length-1&&g.locked.has('p'+p))?'pending':'');e.style.top=Math.round(i*off)+'px';e.dataset.src='p:'+p+':'+i;col.append(e);});
     });
+    this.nertzBtn();this.stuckBtn();
     if(this.shakeNext){
       const k=this.shakeNext;this.shakeNext=null;let e=null;
       if(k==='n')e=ns.querySelector('.card[data-src="n"]');
@@ -980,6 +1025,24 @@ const UI={
       this.shakeIdx=null;
       if(e){e.classList.add('shake');}
     }
+  },
+  stuckBtn(){
+    const b=$('#stuckBtn');const c=client;
+    const show=!!(c&&c.game&&c.phase==='playing'&&Date.now()>=c.goAt);
+    b.classList.toggle('hidden',!show);if(!show)return;
+    const need=c.players.filter(p=>p.active&&p.connected);
+    const n=need.filter(p=>p.stuck).length;
+    b.classList.toggle('on',!!c.stuck);
+    b.textContent=c.stuck?'Stuck '+Math.max(n,1)+'/'+need.length:'Stuck?';
+  },
+  nertzBtn(){
+    const b=$('#nertzBtn');const c=client,g=c&&c.game;
+    const show=!!(g&&c.phase==='playing'&&g.nerts.length===0&&Date.now()>=c.goAt&&!$('#game').classList.contains('hidden'));
+    b.classList.toggle('hidden',!show);
+    if(!show)return;
+    b.disabled=!!c.called;
+    b.querySelector('small').textContent=c.called?'Calling it…':'Tap to end the round';
+    const r=$('#center').getBoundingClientRect();b.style.top=Math.round(r.bottom-b.offsetHeight/2-8)+'px';
   },
   countdown(goAt){
     const box=$('#count');box.classList.remove('hidden');clearInterval(this.cdT);
@@ -991,8 +1054,8 @@ const UI={
     tick();this.cdT=setInterval(tick,100);
   },
   stop(by){
-    clearInterval(this.cdT);$('#count').classList.add('hidden');
-    const b=$('#banner');b.querySelector('b').textContent=by?'NERTS!':'Round over';
+    clearInterval(this.cdT);$('#count').classList.add('hidden');$('#nertzBtn').classList.add('hidden');$('#stuckBtn').classList.add('hidden');
+    const b=$('#banner');b.querySelector('b').textContent=by?'NERTZ!':'Round over';
     b.querySelector('span').textContent=by?(by===client.me?'You called it!':client.nameOf(by)+' called it!'):'The host ended the round';
     b.classList.remove('hidden');this.stopAt=Date.now();
     if(by)sfx.nerts();
@@ -1012,7 +1075,7 @@ const UI={
       const names=r.winners.map(id=>id===c.me?'You':c.nameOf(id));
       s.append(el('h2',null,'🏆 '+names.join(' & ')+(names.length===1&&names[0]!=='You'?' wins!':' win!')));
     }else s.append(el('h2',null,'Round '+r.round));
-    s.append(el('p','sub',r.by?((r.by===c.me?'You':c.nameOf(r.by))+' called Nerts!'):'Round ended early'));
+    s.append(el('p','sub',r.by?((r.by===c.me?'You':c.nameOf(r.by))+' called NERTZ!'):'Round ended early'));
     const t=el('table','res');
     const hr=el('tr');for(const h of ['Player','Center','Left','Round','Total'])hr.append(el('th',null,h));t.append(hr);
     const rowsById=new Map(r.rows.map(x=>[x.id,x]));
@@ -1026,6 +1089,7 @@ const UI={
       tr.append(d,el('td','tot',String(p.score)));t.append(tr);
     }
     s.append(t);
+    s.append(el('p','note','+1 for each card in the center, −2 for each card left in your Nerts pile'));
     s.append(el('p','sub',r.over?'Next match starts everyone back at 0':modeText(c.mode,c.target)));
     if(c.isHost){
       const a=el('button','btn primary',r.over?'Start a new match':'Next round');a.onclick=()=>App.host.startRound();
@@ -1070,7 +1134,7 @@ const UI={
     }
     s.append(el('p','note left',modeText(c.mode,c.target)));
     const snd=el('button','btn',muted?'🔇 Sound off':'🔊 Sound on');snd.onclick=()=>{muted=!muted;store.set('nerts-mute',muted?'1':'0');if(!muted)unlockAudio();snd.textContent=muted?'🔇 Sound off':'🔊 Sound on';};s.append(snd);
-    if(c.isHost&&c.phase==='playing'){const e=el('button','btn','End this round (everyone stuck)');e.onclick=()=>{this.closeModal();App.host.endRound(null);};s.append(e);}
+    if(c.isHost&&c.phase==='playing'){const e=el('button','btn','End this round now');e.onclick=()=>{this.closeModal();App.host.endRound(null);};s.append(e);}
     const rl=el('details','rules');rl.append(el('summary',null,'How to play'));rl.append($('#home .rules ul').cloneNode(true));s.append(rl);
     const lv=el('button','btn danger',c.isHost?(c.online?'End game for everyone':'Quit practice'):'Leave game');lv.onclick=()=>App.leave();s.append(lv);
     const cl=el('button','btn ghost','Back to the game');cl.onclick=()=>{this.closeModal();this.route();};s.append(cl);
@@ -1309,7 +1373,7 @@ App.reset=function(keepModal){
   if(App.link){App.link.close();App.link=null;}
   client=null;drag=null;window.__nerts=null;
   clearInterval(UI.cdT);clearTimeout(UI.resT);
-  for(const s of ['#count','#banner','#netbar'])$(s).classList.add('hidden');
+  for(const s of ['#count','#banner','#netbar','#nertzBtn'])$(s).classList.add('hidden');
   document.querySelectorAll('.dragghost').forEach(g=>g.remove());
   if(!keepModal)UI.closeModal();
   releaseAwake();setBusy(false);UI.show('home');
@@ -1327,6 +1391,8 @@ $('#shareBtn').onclick=()=>{if(client&&client.code)shareInvite(client.code);};
 $('#resetBtn').onclick=()=>{if(client&&confirm('Ask everyone to reset all scores to 0? It only happens if everyone in the game agrees.'))client.propose();};
 $('#leaveLobby').onclick=()=>App.leave();
 $('#menuBtn').onclick=()=>UI.menu();
+$('#stuckBtn').onclick=()=>{if(client){unlockAudio();client.toggleStuck();}};
+$('#nertzBtn').onclick=()=>{if(client){unlockAudio();client.callNertz();}};
 window.addEventListener('resize',()=>{if(client&&client.phase!=='lobby'){UI.layout();UI.mine();}});
 window.addEventListener('beforeunload',e=>{if(App.host&&App.host.online&&client&&client.players.some(p=>p.kind==='remote'&&p.connected)){e.preventDefault();e.returnValue='';}});
 
