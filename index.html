@@ -1019,10 +1019,14 @@ App.join=async function(){
   if(code.length!==4){homeErr('Room codes are 4 letters.');$('#codeIn').focus();return;}
   unlockAudio();
   setBusy(true,'Joining '+code+'…');
-  const c=new Client();const link=new Link(code,name,c);
-  client=c;
-  try{await link.start();}catch(e){client=null;setBusy(false);homeErr(friendly(e));return;}
-  setBusy(false);App.link=link;window.__nerts={client:c,link,App};
+  let lastErr=null;
+  for(let a=0;a<3;a++){
+    const c=new Client();const link=new Link(code,name,c);
+    client=c;
+    try{await link.start();setBusy(false);App.link=link;window.__nerts={client:c,link,App};return;}
+    catch(e){client=null;lastErr=e;if(e&&['peer-unavailable','lib','browser-incompatible'].includes(e.type))break;setBusy(true,'Still connecting…');}
+  }
+  setBusy(false);homeErr(friendly(lastErr));
 };
 App.leave=function(){
   if(App.host&&App.host.online&&client&&client.players.some(p=>p.kind==='remote'&&p.connected)){
