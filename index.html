@@ -273,7 +273,6 @@ const COLORS=['#e53935','#1e88e5','#f9a825','#8e24aa','#fb8c00','#00acc1','#ec40
 const BOT_NAMES=['Ruby','Ziggy','Pip','Juno','Taco','Mo','Bea','Rex'];
 const BOT_SPEED={easy:1700,medium:1050,hard:650};
 const MAX_PLAYERS=8;
-const PEER_PREFIX='jcnerts-v1-';
 const PHASES=new Set(['lobby','playing','ending','results','over']);
 const params=new URLSearchParams(location.search);
 const SPEED_MULT=Math.max(0.02,Math.min(5,parseFloat(params.get('botspeed'))||1));
@@ -401,41 +400,61 @@ class Bot{
   }
 }
 
-/* ---------- networking library ---------- */
+/* ---------- networking: all messages go through a public relay (MQTT over secure WebSocket) ---------- */
 function loadScript(src){return new Promise((res,rej)=>{const s=document.createElement('script');s.src=src;s.async=true;s.onload=res;s.onerror=()=>{s.remove();rej(new Error('load'));};document.head.appendChild(s);});}
-let peerLibP=null;
-function loadPeerLib(){
-  if(window.Peer)return Promise.resolve(window.Peer);
-  if(peerLibP)return peerLibP;
-  const urls=['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'];
-  peerLibP=(async()=>{for(const u of urls){try{await loadScript(u);if(window.Peer)return window.Peer;}catch(e){}}throw Object.assign(new Error('lib'),{type:'lib'});})();
-  peerLibP.catch(()=>{peerLibP=null;});
-  return peerLibP;
+let mqttLibP=null;
+function loadMqttLib(){
+  if(window.mqtt&&window.mqtt.connect)return Promise.resolve(window.mqtt);
+  if(mqttLibP)return mqttLibP;
+  const urls=['https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
+  mqttLibP=(async()=>{for(const u of urls){try{await loadScript(u);if(window.mqtt&&window.mqtt.connect)return window.mqtt;}catch(e){}}throw Object.assign(new Error('lib'),{type:'lib'});})();
+  mqttLibP.catch(()=>{mqttLibP=null;});
+  return mqttLibP;
 }
-function peerOpts(){
-  const o={debug:0};
-  if(params.get('peerHost')){o.host=params.get('peerHost');o.port=+params.get('peerPort')||9000;o.path=params.get('peerPath')||'/';o.secure=params.get('peerSecure')==='1';}
-  return o;
-}
-function openPeer(id){
+const NS='jcnerts/v2/';
+const BROKERS=params.get('broker')?params.get('broker').split(',').map(u=>({url:u})):[
+  {url:'wss://broker.emqx.io:8084/mqtt'},
+  {url:'wss://broker.hivemq.com:8884/mqtt'},
+  {url:'wss://public.cloud.shiftr.io',username:'public',password:'public'}
+];
+function brokerConnect(b,will){
   return new Promise((res,rej)=>{
-    let peer;
-    try{peer=id?new window.Peer(id,peerOpts()):new window.Peer(peerOpts());}catch(e){rej(e);return;}
-    const done=()=>{clearTimeout(t);peer.off('open',onOpen);peer.off('error',onErr);};
-    const onOpen=()=>{done();res(peer);};
-    const onErr=e=>{done();try{peer.destroy()}catch(x){}rej(e);};
-    const t=setTimeout(()=>onErr(Object.assign(new Error('timeout'),{type:'timeout'})),12000);
-    peer.on('open',onOpen);peer.on('error',onErr);
+    let c;
+    try{c=window.mqtt.connect(b.url,{clientId:'jcn_'+rid(14),keepalive:20,reconnectPeriod:2000,connectTimeout:8000,clean:true,username:b.username,password:b.password,will});}
+    catch(e){rej({type:'network'});return;}
+    const t=setTimeout(()=>{try{c.end(true)}catch(e){}rej({type:'network'});},9000);
+    c.once('connect',()=>{clearTimeout(t);c.brokerUrl=b.url;res(c);});
+    c.on('error',()=>{});
   });
+}
+function parseMsg(pl){
+  try{const s=typeof pl==='string'?pl:new TextDecoder().decode(pl);if(!s)return null;const m=JSON.parse(s);return m&&typeof m==='object'&&!Array.isArray(m)?m:null;}catch(e){return null;}
+}
+function freshClaim(m){return m&&typeof m.id==='string'&&typeof m.gid==='string'&&Math.abs(Date.now()-(+m.t||0))<75000?m:null;}
+/* Look on every relay for a phone hosting this code. Resolves {client, claim} on the relay that has it, or {none:true}. */
+async function findHost(code,waitMs){
+  await loadMqttLib();
+  const topic=NS+code+'/host';
+  const conns=await Promise.all(BROKERS.map(b=>brokerConnect(b).catch(()=>null)));
+  const live=conns.filter(Boolean);
+  if(!live.length)throw {type:'network'};
+  const hit=await new Promise(res=>{
+    let done=false;const t=setTimeout(()=>{done=true;res(null);},waitMs||2500);
+    for(const c of live){
+      c.on('message',(tp,pl)=>{if(done||tp!==topic)return;const m=freshClaim(parseMsg(pl));if(m){done=true;clearTimeout(t);res({client:c,claim:m});}});
+      c.subscribe(topic);
+    }
+  });
+  for(const c of live)if(!hit||c!==hit.client){try{c.end(true)}catch(e){}}
+  if(hit){hit.client.removeAllListeners('message');hit.client.unsubscribe(topic);return hit;}
+  return {none:true};
 }
 function friendly(e){
   const t=e&&e.type;
-  if(t==='peer-unavailable')return "No game with that code. Check the code and try again.";
   if(t==='lib')return "Couldn't load online play. Check your internet connection.";
-  if(t==='browser-incompatible')return "This browser can't do online play. Try Chrome or Safari.";
   if(t==='full')return "That game is full (8 players max).";
-  if(t==='timeout')return "Couldn't connect. Check your internet. If the game's host just dropped out, wait a minute and try again.";
-  return "Couldn't reach the game server. Check your connection and try again.";
+  if(t==='timeout')return "The game didn't answer. Make sure the host still has the game open on their screen, then try again.";
+  return "Couldn't reach the game server. Check your internet connection and try again.";
 }
 
 /* ---------- saved games (every phone keeps its own copy) ---------- */
@@ -444,7 +463,14 @@ const ID_RE=/^[a-z0-9-]{4,40}$/;
 function rid(n){const A='abcdefghijklmnopqrstuvwxyz0123456789';const b=crypto.getRandomValues(new Uint8Array(n));let s='';for(const x of b)s+=A[x%36];return s;}
 function cleanId(s){s=String(s==null?'':s).toLowerCase().slice(0,40);return ID_RE.test(s)?s:'';}
 const DEVICE_KEY=(()=>{let k=store.get('nerts-device','');if(!ID_RE.test(k)){k=rid(12);store.set('nerts-device',k);}return k;})();
-const TAB_ID=(()=>{try{let t=sessionStorage.getItem('nerts-tab');if(!/^[a-z0-9]{8}$/.test(t||'')){t=rid(8);sessionStorage.setItem('nerts-tab',t);}return t;}catch(e){return rid(8);}})();
+let TAB_ID=(()=>{try{let t=sessionStorage.getItem('nerts-tab');if(!/^[a-z0-9]{8}$/.test(t||'')){t=rid(8);sessionStorage.setItem('nerts-tab',t);}return t;}catch(e){return rid(8);}})();
+(()=>{try{
+  const me=rid(8),bc=new BroadcastChannel('nerts-tabs');
+  bc.onmessage=e=>{const d=e.data||{};
+    if(d.q&&d.q===TAB_ID&&d.from!==me)bc.postMessage({dup:TAB_ID,to:d.from});
+    else if(d.dup&&d.dup===TAB_ID&&d.to===me){TAB_ID=rid(8);try{sessionStorage.setItem('nerts-tab',TAB_ID)}catch(x){}}};
+  bc.postMessage({q:TAB_ID,from:me});
+}catch(e){}})();
 function cleanRecord(r){
   if(!r||typeof r!=='object')return null;
   const code=String(r.code||'').toUpperCase();if(!/^[A-Z]{4}$/.test(code))return null;
@@ -468,32 +494,109 @@ class Host{
   constructor(online,rec){
     this.online=online;this.players=[];this.phase='lobby';this.piles=[];this.round=0;
     this.gid=rid(12);this.code=null;this.mode='race';this.target=100;this.rev=0;this.matchOver=false;this.winners=[];this.updatedAt=Date.now();
-    this.peer=null;this.playedIds=new Set();this.lastResults=null;this.pTimer=null;this.hb=null;
+    this.mq=null;this.playedIds=new Set();this.lastResults=null;this.pTimer=null;this.hb=null;
     this.finals=null;this.finalTimer=null;this.nertsBy=null;this.goAt=0;this.closed=false;
     this.proposal=null;this.pendingAdopt=null;this.localId=null;
     if(rec){this.gid=rec.gid;this.code=rec.code;this.applyRecord(rec);}
   }
   async open(code){
-    await loadPeerLib();
-    if(code){this.peer=await openPeer(PEER_PREFIX+code);this.code=code;}
-    else{
-      const mine=new Set(Saved.list().map(r=>r.code));let lastErr=null;
-      for(let i=0;i<8&&!this.peer;i++){
-        const c=makeCode();if(mine.has(c))continue;
-        try{this.peer=await openPeer(PEER_PREFIX+c);this.code=c;}
-        catch(e){lastErr=e;if(!e||e.type!=='unavailable-id')throw e;}
+    await loadMqttLib();
+    const mine=new Set(Saved.list().map(r=>r.code));
+    for(let i=0;i<8&&!this.mqs;i++){
+      const c=code||makeCode();
+      if(!code&&mine.has(c))continue;
+      const base=NS+c+'/';
+      const conns=(await Promise.all(BROKERS.map(b=>brokerConnect(b,{topic:base+'host',payload:'',retain:true,qos:1}).catch(()=>null)))).filter(Boolean);
+      if(!conns.length)throw {type:'network'};
+      if(!code){
+        // make sure nobody else is already using this code
+        const taken=await new Promise(res=>{const t=setTimeout(()=>res(false),1200);for(const mq of conns){mq.on('message',(tp,pl)=>{if(tp===base+'host'&&freshClaim(parseMsg(pl))){clearTimeout(t);res(true);}});mq.subscribe(base+'host');}});
+        for(const mq of conns)mq.removeAllListeners('message');
+        if(taken){for(const mq of conns){try{mq.end(false)}catch(e){}}continue;}
       }
-      if(!this.peer)throw lastErr||new Error('room');
+      this.mqs=conns;this.mq=conns[0];this.code=c;this.base=base;
     }
-    this.peer.on('connection',c=>this.onConn(c));
-    this.peer.on('disconnected',()=>{if(!this.closed)setTimeout(()=>{try{if(this.peer&&this.peer.disconnected&&!this.peer.destroyed)this.peer.reconnect();}catch(e){}},1000);});
-    this.peer.on('error',()=>{});
+    if(!this.mqs)throw {type:'network'};
+    this.hostId=rid(10);this.claimT=Date.now();this.routes=new Map();
+    for(const mq of this.mqs){
+      mq.on('message',(tp,pl)=>this.onMsg(mq,tp,pl));
+      mq.on('connect',()=>{if(!this.closed){mq.subscribe([this.base+'up/+',this.base+'host']);this.claimOn(mq);}});
+      mq.subscribe([this.base+'up/+',this.base+'host']);
+      this.claimOn(mq);
+    }
+    this.claimTimer=setInterval(()=>this.claim(),25000);
     this.hb=setInterval(()=>this.heartbeat(),4000);
+  }
+  claimOn(mq){if(this.closed)return;try{mq.publish(this.base+'host',JSON.stringify({id:this.hostId,gid:this.gid,t:Date.now(),c:this.claimT}),{retain:true,qos:1});}catch(e){}}
+  claim(){for(const mq of this.mqs||[])this.claimOn(mq);}
+  relays(){return (this.mqs||[]).map(m=>{try{return new URL(m.brokerUrl).hostname}catch(e){return ''}}).join(', ');}
+  sendTo(route,m){const mq=route&&this.routes&&this.routes.get(route);if(!mq)return;try{mq.publish(this.base+'down/'+route,JSON.stringify(m));}catch(e){}}
+  onMsg(mq,tp,pl){
+    if(this.closed)return;
+    if(tp===this.base+'host'){
+      const m=freshClaim(parseMsg(pl));
+      if(m&&m.id!==this.hostId){
+        // another phone opened this same game at the same moment: the earlier one keeps it
+        const theirs=+m.c||+m.t;
+        if(theirs<this.claimT||(theirs===this.claimT&&m.id<this.hostId))this.yieldTo();
+        else this.claimOn(mq);
+      }
+      return;
+    }
+    if(!tp.startsWith(this.base+'up/'))return;
+    const route=tp.slice(this.base.length+3);if(!/^[a-z0-9]{6,20}$/.test(route))return;
+    const m=parseMsg(pl);if(!m)return;
+    this.routes.set(route,mq);
+    if(m.t==='hello'){this.hello(route,m);return;}
+    const p=this.players.find(x=>x.kind==='remote'&&x.route===route);
+    if(!p||!p.connected){this.sendTo(route,{t:'rehello'});return;}
+    p.seen=Date.now();this.handle(p.id,m);
+  }
+  yieldTo(){
+    if(this.players.some(p=>p.kind==='remote'&&p.connected)){this.claim();return;}
+    this.yielded=true;App.yieldHost(this.code);
+  }
+  heartbeat(){
+    const now=Date.now();
+    for(const p of this.players.slice()){
+      if(p.kind!=='remote'||!p.connected)continue;
+      if(now-p.seen>14000){this.dropConn(p);continue;}
+      p.deliver({t:'hb'});
+    }
+  }
+  dropConn(p){
+    p.connected=false;
+    if(this.proposal&&this.proposal.voters.includes(p.id)){this.proposal=null;this.broadcast({t:'note',text:p.name+' left, so the reset vote was cancelled.'});}
+    if(this.phase==='lobby'&&p.score===0&&p.wins===0)this.players=this.players.filter(x=>x!==p);
+    if(this.phase==='ending'&&this.finals){this.finals.add(p.id);this.checkFinals();}
+    if(this.phase==='playing')this.checkStuck();
+    this.touch(false);this.pushState();
+  }
+  hello(route,m){
+    const name=cleanName(m.name)||'Player';
+    const key=cleanId(m.key)||rid(12);const sid=/^[a-z0-9]{8}$/.test(m.sid||'')?m.sid:rid(8);
+    const rec=cleanRecord(m.saved);if(rec&&rec.code===this.code)this.offer(rec);
+    const usable=p=>p&&p.kind==='remote'&&(!p.connected||p.sid===sid||p.route===route);
+    let newId=key,pl=null;
+    const c1=this.players.find(p=>p.id===key);
+    if(c1){
+      if(usable(c1))pl=c1;
+      else{newId=(key+'-'+sid).slice(0,40);const c2=this.players.find(p=>p.id===newId);if(usable(c2))pl=c2;else if(c2)newId=key+'-'+rid(6);}
+    }else pl=this.players.find(p=>p.kind==='remote'&&(p.route===route||(!p.connected&&p.name.toLowerCase()===name.toLowerCase())))||null;
+    if(pl){pl.route=route;pl.connected=true;pl.sid=sid;pl.name=name;}
+    else{
+      if(this.players.length>=MAX_PLAYERS){this.sendTo(route,{t:'full'});return;}
+      pl=this.mkPlayer(newId,name,'remote',null);pl.sid=sid;pl.route=route;
+    }
+    const me=pl;pl.deliver=msg=>{if(me.connected)this.sendTo(me.route,msg);};
+    pl.seen=Date.now();this.touch(false);
+    pl.deliver(this.welcome(pl));
+    this.pushState();
   }
   mkPlayer(id,name,kind,seat){
     const used=new Set(this.players.map(p=>p.seat));
     if(seat==null||used.has(seat)){seat=0;while(used.has(seat))seat++;}
-    const p={id,name,kind,seat,score:0,wins:0,played:0,left:13,active:false,stuck:false,connected:true,cards:[],deliver:null,conn:null,sid:null,seen:Date.now(),bot:null,level:null};
+    const p={id,name,kind,seat,score:0,wins:0,played:0,left:13,active:false,stuck:false,connected:true,cards:[],deliver:null,route:null,sid:null,seen:Date.now(),bot:null,level:null};
     this.players.push(p);return p;
   }
   applyRecord(rec){
@@ -516,56 +619,6 @@ class Host{
     if(!rec||rec.gid!==this.gid||!isNewer(rec,this.record()))return;
     if(this.phase==='playing'||this.phase==='ending'){if(isNewer(rec,this.pendingAdopt))this.pendingAdopt=rec;return;}
     this.applyRecord(rec);
-  }
-  heartbeat(){
-    const now=Date.now();
-    for(const p of this.players.slice()){
-      if(p.kind!=='remote'||!p.connected)continue;
-      if(now-p.seen>14000){this.dropConn(p);continue;}
-      p.deliver({t:'hb'});
-    }
-  }
-  dropConn(p){
-    const c=p.conn;p.conn=null;p.connected=false;try{c&&c.close()}catch(e){}
-    if(this.proposal&&this.proposal.voters.includes(p.id)){this.proposal=null;this.broadcast({t:'note',text:p.name+' left, so the reset vote was cancelled.'});}
-    if(this.phase==='lobby'&&p.score===0&&p.wins===0)this.players=this.players.filter(x=>x!==p);
-    if(this.phase==='ending'&&this.finals){this.finals.add(p.id);this.checkFinals();}
-    if(this.phase==='playing')this.checkStuck();
-    this.touch(false);this.pushState();
-  }
-  onConn(conn){
-    if(this.closed){setTimeout(()=>{try{conn.close()}catch(e){}},0);return;}
-    let pl=null;
-    conn.on('data',m=>{
-      if(this.closed||!m||typeof m!=='object')return;
-      if(m.t==='hello'){
-        const name=cleanName(m.name)||'Player';
-        const key=cleanId(m.key)||rid(12);const sid=/^[a-z0-9]{8}$/.test(m.sid||'')?m.sid:rid(8);
-        const rec=cleanRecord(m.saved);if(rec&&rec.code===this.code)this.offer(rec);
-        const usable=p=>p&&p.kind==='remote'&&(!p.connected||p.sid===sid);
-        let newId=key;pl=null;
-        const c1=this.players.find(p=>p.id===key);
-        if(c1){
-          if(usable(c1))pl=c1;
-          else{newId=(key+'-'+sid).slice(0,40);const c2=this.players.find(p=>p.id===newId);if(usable(c2))pl=c2;else if(c2)newId=key+'-'+rid(6);}
-        }else pl=this.players.find(p=>p.kind==='remote'&&!p.connected&&p.name.toLowerCase()===name.toLowerCase())||null;
-        if(pl){
-          if(pl.conn&&pl.conn!==conn){const old=pl.conn;pl.conn=null;try{old.close()}catch(e){}}
-          pl.conn=conn;pl.connected=true;pl.sid=sid;pl.name=name;
-        }else{
-          if(this.players.length>=MAX_PLAYERS){try{conn.send({t:'full'})}catch(e){}setTimeout(()=>{try{conn.close()}catch(e){}},800);return;}
-          pl=this.mkPlayer(newId,name,'remote',null);pl.sid=sid;pl.conn=conn;
-        }
-        const me=pl;pl.deliver=msg=>{const c=me.conn;if(c&&c.open){try{c.send(msg)}catch(e){}}};
-        pl.seen=Date.now();this.touch(false);
-        pl.deliver(this.welcome(pl));
-        this.pushState();
-        return;
-      }
-      if(pl&&pl.conn===conn){pl.seen=Date.now();this.handle(pl.id,m);}
-    });
-    conn.on('close',()=>{if(pl&&pl.conn===conn)this.dropConn(pl);});
-    conn.on('error',()=>{});
   }
   attachLocal(client,name){
     let p=this.players.find(x=>x.id===DEVICE_KEY&&x.kind!=='bot')||this.players.find(x=>x.kind==='remote'&&!x.connected&&x.name.toLowerCase()===name.toLowerCase());
@@ -590,7 +643,7 @@ class Host{
   removePlayer(id){
     if(this.phase!=='lobby'||this.proposal)return;
     const p=this.players.find(x=>x.id===id);if(!this.canRemove(p))return;
-    if(p.kind==='remote'&&p.connected){p.deliver&&p.deliver({t:'kicked'});const c=p.conn;p.conn=null;setTimeout(()=>{try{c&&c.close()}catch(e){}},400);}
+    if(p.kind==='remote'&&p.connected){p.deliver&&p.deliver({t:'kicked'});}
     if(p.bot)p.bot.stop();
     this.players=this.players.filter(x=>x!==p);this.touch(p.score!==0||p.wins!==0);this.pushState();
   }
@@ -716,72 +769,68 @@ class Host{
   }
   toLobby(){if(this.phase==='results'||this.phase==='over'){this.phase='lobby';this.pushState();}}
   close(){
-    this.closed=true;clearInterval(this.hb);clearTimeout(this.finalTimer);clearTimeout(this.pTimer);
+    for(const p of this.players)if(p.kind==='remote'&&p.connected)this.sendTo(p.route,{t:'bye',code:this.online?this.code:null});
+    this.closed=true;clearInterval(this.hb);clearInterval(this.claimTimer);clearTimeout(this.finalTimer);clearTimeout(this.pTimer);
     for(const p of this.players)if(p.bot)p.bot.stop();
-    for(const p of this.players)if(p.kind==='remote'&&p.connected)p.deliver&&p.deliver({t:'bye',code:this.online?this.code:null});
-    setTimeout(()=>{try{this.peer&&this.peer.destroy()}catch(e){}},250);
+    const mqs=this.mqs||[];
+    for(const mq of mqs)if(!this.yielded){try{mq.publish(this.base+'host','',{retain:true,qos:1});}catch(e){}}
+    setTimeout(()=>{for(const mq of mqs){try{mq.end(false)}catch(e){}}},400);
   }
 }
 
 /* ---------- link from a joining phone to the host ---------- */
 class Link{
-  constructor(code,name,client){this.code=code;this.name=name;this.c=client;this.peer=null;this.conn=null;this.closed=false;this.recon=false;this.hb=null;client.send=m=>this.send(m);this.vis=()=>{if(document.visibilityState==='visible')this.check();};}
-  async start(){
-    await loadPeerLib();
-    this.peer=await openPeer(null);
-    this.peer.on('disconnected',()=>{if(!this.closed)setTimeout(()=>{try{if(this.peer.disconnected&&!this.peer.destroyed)this.peer.reconnect();}catch(e){}},1000);});
-    this.peer.on('error',()=>{});
-    try{await this.connect();}catch(e){this.closed=true;try{this.peer.destroy()}catch(x){}throw e;}
+  constructor(code,name,client){
+    this.code=code;this.name=name;this.c=client;this.mq=null;this.route=rid(10);this.base=NS+code+'/';
+    this.closed=false;this.recon=false;this.hb=null;this.started=false;this.hostGone=false;this.onWelcome=null;
+    client.send=m=>this.send(m);
+    this.vis=()=>{if(document.visibilityState==='visible')this.check();};
+  }
+  async start(found){
+    this.mq=found.client;
+    this.mq.on('message',(tp,pl)=>this.onMsg(tp,pl));
+    this.mq.on('connect',()=>{if(this.closed)return;this.subscribe();if(this.started)this.hello();});
+    this.subscribe();
+    try{await this.handshake(10000);}catch(e){this.closed=true;try{this.mq.end(true)}catch(x){}throw e;}
+    this.started=true;
     this.hb=setInterval(()=>this.beat(),4000);
     document.addEventListener('visibilitychange',this.vis);
   }
-  connect(){
+  subscribe(){this.mq.subscribe([this.base+'down/'+this.route,this.base+'host']);}
+  hello(){this.send({t:'hello',name:this.name,key:DEVICE_KEY,sid:TAB_ID,saved:Saved.get(this.code)});}
+  handshake(ms){
     return new Promise((res,rej)=>{
-      if(!this.peer||this.peer.destroyed){rej(Object.assign(new Error('offline'),{type:'network'}));return;}
-      if(this.peer.disconnected){try{this.peer.reconnect()}catch(e){}}
-      let conn;
-      try{conn=this.peer.connect(PEER_PREFIX+this.code,{reliable:true,serialization:'json'});}catch(e){rej(Object.assign(new Error('connect'),{type:'network'}));return;}
-      let done=false;
-      const fin=e=>{if(done)return;done=true;clearTimeout(t);this.peer.off('error',onErr);if(e){try{conn&&conn.close()}catch(x){}rej(e);}else res();};
-      const onErr=e=>{if(e&&e.type==='peer-unavailable')fin(Object.assign(new Error('nope'),{type:'peer-unavailable'}));};
-      const t=setTimeout(()=>fin(Object.assign(new Error('timeout'),{type:'timeout'})),12000);
-      this.peer.on('error',onErr);
-      if(!conn){fin(Object.assign(new Error('connect'),{type:'network'}));return;}
-      conn.on('open',()=>{if(done){try{conn.close()}catch(x){}return;}this.attach(conn);fin();});
+      const iv=setInterval(()=>this.hello(),2000);
+      const t=setTimeout(()=>{clearInterval(iv);this.onWelcome=null;rej({type:'timeout'});},ms);
+      this.onWelcome=()=>{clearInterval(iv);clearTimeout(t);this.onWelcome=null;res();};
+      this.hello();
     });
   }
-  attach(conn){
-    if(this.conn&&this.conn!==conn){const o=this.conn;this.conn=null;try{o.close()}catch(e){}}
-    this.conn=conn;this.c.lastMsg=Date.now();
-    conn.on('data',m=>{if(this.conn===conn&&!this.closed)this.c.receive(m);});
-    conn.on('close',()=>{if(this.conn===conn){this.conn=null;this.lost();}});
-    conn.on('error',()=>{});
-    conn.send({t:'hello',name:this.name,key:DEVICE_KEY,sid:TAB_ID,saved:Saved.get(this.code)});
+  onMsg(tp,pl){
+    if(this.closed)return;
+    if(tp===this.base+'host'){this.hostGone=!freshClaim(parseMsg(pl));return;}
+    if(tp!==this.base+'down/'+this.route)return;
+    const m=parseMsg(pl);if(!m)return;
+    this.c.lastMsg=Date.now();
+    if(m.t==='rehello'){this.hello();return;}
+    if(m.t==='welcome'){if(this.onWelcome)this.onWelcome();if(this.recon){this.recon=false;UI.net(null);}}
+    this.c.receive(m);
   }
-  send(m){const c=this.conn;if(c&&c.open){try{c.send(m)}catch(e){}}}
+  send(m){if(!this.mq)return;try{this.mq.publish(this.base+'up/'+this.route,JSON.stringify(m));}catch(e){}}
   beat(){
-    if(this.closed||this.recon)return;
-    if(!this.conn){this.lost();return;}
+    if(this.closed)return;
     this.send({t:'hb'});
-    if(Date.now()-this.c.lastMsg>13000){const c=this.conn;this.conn=null;try{c.close()}catch(e){}this.lost();}
+    const quiet=Date.now()-this.c.lastMsg;
+    if(quiet>13000&&!this.recon){this.recon=true;UI.net('Reconnecting…');}
+    if(this.recon)this.hello();
+    if(quiet>45000||(this.hostGone&&quiet>9000)){UI.net(null);UI.ended('Lost connection to the host.',this.c.record?this.code:null);}
   }
-  check(){if(this.closed)return;if(!this.conn||!this.conn.open||Date.now()-this.c.lastMsg>9000)this.lost();else this.send({t:'hb'});}
-  async lost(){
-    if(this.closed||this.recon)return;
-    this.recon=true;UI.net('Reconnecting…');
-    let misses=0;
-    for(let i=0;i<20&&!this.closed;i++){
-      try{await this.connect();this.recon=false;UI.net(null);return;}
-      catch(e){if(e&&e.type==='peer-unavailable'&&++misses>=4)break;}
-      await sleep(1500);
-    }
-    this.recon=false;
-    if(!this.closed){UI.net(null);UI.ended('Lost connection to the host.',this.c.record?this.code:null);}
-  }
+  check(){if(this.closed)return;if(Date.now()-this.c.lastMsg>9000){this.recon=true;UI.net('Reconnecting…');}this.hello();}
   close(){
-    this.closed=true;clearInterval(this.hb);document.removeEventListener('visibilitychange',this.vis);
+    if(this.closed)return;
     this.send({t:'leave'});
-    setTimeout(()=>{try{this.conn&&this.conn.close()}catch(e){}try{this.peer&&this.peer.destroy()}catch(e){}},250);
+    this.closed=true;clearInterval(this.hb);document.removeEventListener('visibilitychange',this.vis);
+    const mq=this.mq;setTimeout(()=>{try{mq&&mq.end(false)}catch(e){}},300);
   }
 }
 
@@ -1133,6 +1182,7 @@ const UI={
       const sh=el('button','btn small','Share invite');sh.onclick=()=>shareInvite(c.code);r.append(sh);s.append(r);
     }
     s.append(el('p','note left',modeText(c.mode,c.target)));
+    if(c.online){const r=App.host?App.host.relays():(App.link&&App.link.mq?(()=>{try{return new URL(App.link.mq.brokerUrl).hostname}catch(e){return ''}})():'');if(r)s.append(el('p','note left','Connected through: '+r));}
     const snd=el('button','btn',muted?'🔇 Sound off':'🔊 Sound on');snd.onclick=()=>{muted=!muted;store.set('nerts-mute',muted?'1':'0');if(!muted)unlockAudio();snd.textContent=muted?'🔇 Sound off':'🔊 Sound on';};s.append(snd);
     if(c.isHost&&c.phase==='playing'){const e=el('button','btn','End this round now');e.onclick=()=>{this.closeModal();App.host.endRound(null);};s.append(e);}
     const rl=el('details','rules');rl.append(el('summary',null,'How to play'));rl.append($('#home .rules ul').cloneNode(true));s.append(rl);
@@ -1322,16 +1372,16 @@ App.practice=function(){
   const host=new Host(false,null);
   if(App.startHosting(host,name)){host.addBot('medium');host.addBot('medium');}
 };
-async function tryJoin(code,name,saved){
+async function tryJoin(code,name,saved,found){
   const c=new Client();c.expectGid=saved?saved.gid:null;
   const link=new Link(code,name,c);
   client=c;
-  try{await link.start();App.link=link;window.__nerts={client:c,link,App};return null;}
+  try{await link.start(found);App.link=link;window.__nerts={client:c,link,App};return null;}
   catch(e){if(client===c)client=null;return e||{type:'timeout'};}
 }
 async function tryHost(code,name,saved){
   const host=new Host(true,saved);
-  try{await host.open(code);}catch(e){return e||{type:'timeout'};}
+  try{await host.open(code);}catch(e){return e||{type:'network'};}
   return App.startHosting(host,name)?null:{type:'full'};
 }
 /* Join the game with this code. If nobody has it open and this phone has a saved copy, reopen it here. */
@@ -1344,23 +1394,27 @@ App.enter=async function(codeArg){
     const saved=Saved.get(code);
     setBusy(true,(saved?'Opening ':'Joining ')+code+'…');
     let lastErr=null;
-    for(let a=0;a<4;a++){
-      const e=await tryJoin(code,name,saved);
-      if(!e){setBusy(false);return;}
-      lastErr=e;
-      if(e.type==='peer-unavailable'){
+    for(let a=0;a<3;a++){
+      let found;
+      try{found=await findHost(code);}catch(e){lastErr=e;if(e&&e.type==='lib')break;await sleep(1500);continue;}
+      if(found.none){
         if(!saved){setBusy(false);homeErr('Nobody is playing game '+code+' right now. Check the code, or ask someone who was in it to open it first.');return;}
         const h=await tryHost(code,name,saved);
         if(!h){setBusy(false);return;}
-        lastErr=h;
-        if(h.type==='unavailable-id')continue;
-        break;
+        lastErr=h;break;
       }
-      if(['lib','browser-incompatible'].includes(e.type))break;
+      const e=await tryJoin(code,name,saved,found);
+      if(!e){setBusy(false);return;}
+      lastErr=e;
       setBusy(true,'Still connecting…');
     }
     setBusy(false);homeErr(friendly(lastErr));
   }finally{App.busy=false;}
+};
+/* Two phones reopened the same saved game at the same moment; the later one joins the earlier one. */
+App.yieldHost=function(code){
+  App.reset(true);toast('Someone else just opened this game. Joining them…');
+  setTimeout(()=>App.enter(code),400);
 };
 App.leave=function(){
   if(App.host&&App.host.online&&client&&client.players.some(p=>p.kind==='remote'&&p.connected)){

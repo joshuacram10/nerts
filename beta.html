@@ -412,7 +412,7 @@ function loadMqttLib(){
   return mqttLibP;
 }
 const NS='jcnerts/v2/';
-const BROKERS=params.get('broker')?[{url:params.get('broker')}]:[
+const BROKERS=params.get('broker')?params.get('broker').split(',').map(u=>({url:u})):[
   {url:'wss://broker.emqx.io:8084/mqtt'},
   {url:'wss://broker.hivemq.com:8884/mqtt'},
   {url:'wss://public.cloud.shiftr.io',username:'public',password:'public'}
@@ -463,7 +463,14 @@ const ID_RE=/^[a-z0-9-]{4,40}$/;
 function rid(n){const A='abcdefghijklmnopqrstuvwxyz0123456789';const b=crypto.getRandomValues(new Uint8Array(n));let s='';for(const x of b)s+=A[x%36];return s;}
 function cleanId(s){s=String(s==null?'':s).toLowerCase().slice(0,40);return ID_RE.test(s)?s:'';}
 const DEVICE_KEY=(()=>{let k=store.get('nerts-device','');if(!ID_RE.test(k)){k=rid(12);store.set('nerts-device',k);}return k;})();
-const TAB_ID=(()=>{try{let t=sessionStorage.getItem('nerts-tab');if(!/^[a-z0-9]{8}$/.test(t||'')){t=rid(8);sessionStorage.setItem('nerts-tab',t);}return t;}catch(e){return rid(8);}})();
+let TAB_ID=(()=>{try{let t=sessionStorage.getItem('nerts-tab');if(!/^[a-z0-9]{8}$/.test(t||'')){t=rid(8);sessionStorage.setItem('nerts-tab',t);}return t;}catch(e){return rid(8);}})();
+(()=>{try{
+  const me=rid(8),bc=new BroadcastChannel('nerts-tabs');
+  bc.onmessage=e=>{const d=e.data||{};
+    if(d.q&&d.q===TAB_ID&&d.from!==me)bc.postMessage({dup:TAB_ID,to:d.from});
+    else if(d.dup&&d.dup===TAB_ID&&d.to===me){TAB_ID=rid(8);try{sessionStorage.setItem('nerts-tab',TAB_ID)}catch(x){}}};
+  bc.postMessage({q:TAB_ID,from:me});
+}catch(e){}})();
 function cleanRecord(r){
   if(!r||typeof r!=='object')return null;
   const code=String(r.code||'').toUpperCase();if(!/^[A-Z]{4}$/.test(code))return null;
@@ -495,33 +502,36 @@ class Host{
   async open(code){
     await loadMqttLib();
     const mine=new Set(Saved.list().map(r=>r.code));
-    for(let i=0;i<8&&!this.mq;i++){
+    for(let i=0;i<8&&!this.mqs;i++){
       const c=code||makeCode();
       if(!code&&mine.has(c))continue;
       const base=NS+c+'/';
-      let mq=null,lastErr=null;
-      for(const b of BROKERS){try{mq=await brokerConnect(b,{topic:base+'host',payload:'',retain:true,qos:1});break;}catch(e){lastErr=e;}}
-      if(!mq)throw lastErr||{type:'network'};
+      const conns=(await Promise.all(BROKERS.map(b=>brokerConnect(b,{topic:base+'host',payload:'',retain:true,qos:1}).catch(()=>null)))).filter(Boolean);
+      if(!conns.length)throw {type:'network'};
       if(!code){
         // make sure nobody else is already using this code
-        const taken=await new Promise(res=>{const t=setTimeout(()=>res(false),1200);mq.on('message',(tp,pl)=>{if(tp===base+'host'&&freshClaim(parseMsg(pl))){clearTimeout(t);res(true);}});mq.subscribe(base+'host');});
-        mq.removeAllListeners('message');
-        if(taken){try{mq.end(false)}catch(e){}continue;}
+        const taken=await new Promise(res=>{const t=setTimeout(()=>res(false),1200);for(const mq of conns){mq.on('message',(tp,pl)=>{if(tp===base+'host'&&freshClaim(parseMsg(pl))){clearTimeout(t);res(true);}});mq.subscribe(base+'host');}});
+        for(const mq of conns)mq.removeAllListeners('message');
+        if(taken){for(const mq of conns){try{mq.end(false)}catch(e){}}continue;}
       }
-      this.mq=mq;this.code=c;this.base=base;
+      this.mqs=conns;this.mq=conns[0];this.code=c;this.base=base;
     }
-    if(!this.mq)throw {type:'network'};
-    this.hostId=rid(10);this.claimT=Date.now();
-    this.mq.on('message',(tp,pl)=>this.onMsg(tp,pl));
-    this.mq.on('connect',()=>{if(!this.closed){this.mq.subscribe([this.base+'up/+',this.base+'host']);this.claim();}});
-    this.mq.subscribe([this.base+'up/+',this.base+'host']);
-    this.claim();
+    if(!this.mqs)throw {type:'network'};
+    this.hostId=rid(10);this.claimT=Date.now();this.routes=new Map();
+    for(const mq of this.mqs){
+      mq.on('message',(tp,pl)=>this.onMsg(mq,tp,pl));
+      mq.on('connect',()=>{if(!this.closed){mq.subscribe([this.base+'up/+',this.base+'host']);this.claimOn(mq);}});
+      mq.subscribe([this.base+'up/+',this.base+'host']);
+      this.claimOn(mq);
+    }
     this.claimTimer=setInterval(()=>this.claim(),25000);
     this.hb=setInterval(()=>this.heartbeat(),4000);
   }
-  claim(){if(this.closed||!this.mq)return;try{this.mq.publish(this.base+'host',JSON.stringify({id:this.hostId,gid:this.gid,t:Date.now(),c:this.claimT}),{retain:true,qos:1});}catch(e){}}
-  sendTo(route,m){if(!this.mq||!route)return;try{this.mq.publish(this.base+'down/'+route,JSON.stringify(m));}catch(e){}}
-  onMsg(tp,pl){
+  claimOn(mq){if(this.closed)return;try{mq.publish(this.base+'host',JSON.stringify({id:this.hostId,gid:this.gid,t:Date.now(),c:this.claimT}),{retain:true,qos:1});}catch(e){}}
+  claim(){for(const mq of this.mqs||[])this.claimOn(mq);}
+  relays(){return (this.mqs||[]).map(m=>{try{return new URL(m.brokerUrl).hostname}catch(e){return ''}}).join(', ');}
+  sendTo(route,m){const mq=route&&this.routes&&this.routes.get(route);if(!mq)return;try{mq.publish(this.base+'down/'+route,JSON.stringify(m));}catch(e){}}
+  onMsg(mq,tp,pl){
     if(this.closed)return;
     if(tp===this.base+'host'){
       const m=freshClaim(parseMsg(pl));
@@ -529,13 +539,14 @@ class Host{
         // another phone opened this same game at the same moment: the earlier one keeps it
         const theirs=+m.c||+m.t;
         if(theirs<this.claimT||(theirs===this.claimT&&m.id<this.hostId))this.yieldTo();
-        else this.claim();
+        else this.claimOn(mq);
       }
       return;
     }
     if(!tp.startsWith(this.base+'up/'))return;
     const route=tp.slice(this.base.length+3);if(!/^[a-z0-9]{6,20}$/.test(route))return;
     const m=parseMsg(pl);if(!m)return;
+    this.routes.set(route,mq);
     if(m.t==='hello'){this.hello(route,m);return;}
     const p=this.players.find(x=>x.kind==='remote'&&x.route===route);
     if(!p||!p.connected){this.sendTo(route,{t:'rehello'});return;}
@@ -761,11 +772,9 @@ class Host{
     for(const p of this.players)if(p.kind==='remote'&&p.connected)this.sendTo(p.route,{t:'bye',code:this.online?this.code:null});
     this.closed=true;clearInterval(this.hb);clearInterval(this.claimTimer);clearTimeout(this.finalTimer);clearTimeout(this.pTimer);
     for(const p of this.players)if(p.bot)p.bot.stop();
-    const mq=this.mq;
-    if(mq){
-      if(!this.yielded){try{mq.publish(this.base+'host','',{retain:true,qos:1});}catch(e){}}
-      setTimeout(()=>{try{mq.end(false)}catch(e){}},400);
-    }
+    const mqs=this.mqs||[];
+    for(const mq of mqs)if(!this.yielded){try{mq.publish(this.base+'host','',{retain:true,qos:1});}catch(e){}}
+    setTimeout(()=>{for(const mq of mqs){try{mq.end(false)}catch(e){}}},400);
   }
 }
 
@@ -1173,6 +1182,7 @@ const UI={
       const sh=el('button','btn small','Share invite');sh.onclick=()=>shareInvite(c.code);r.append(sh);s.append(r);
     }
     s.append(el('p','note left',modeText(c.mode,c.target)));
+    if(c.online){const r=App.host?App.host.relays():(App.link&&App.link.mq?(()=>{try{return new URL(App.link.mq.brokerUrl).hostname}catch(e){return ''}})():'');if(r)s.append(el('p','note left','Connected through: '+r));}
     const snd=el('button','btn',muted?'🔇 Sound off':'🔊 Sound on');snd.onclick=()=>{muted=!muted;store.set('nerts-mute',muted?'1':'0');if(!muted)unlockAudio();snd.textContent=muted?'🔇 Sound off':'🔊 Sound on';};s.append(snd);
     if(c.isHost&&c.phase==='playing'){const e=el('button','btn','End this round now');e.onclick=()=>{this.closeModal();App.host.endRound(null);};s.append(e);}
     const rl=el('details','rules');rl.append(el('summary',null,'How to play'));rl.append($('#home .rules ul').cloneNode(true));s.append(rl);
