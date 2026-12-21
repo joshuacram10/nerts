@@ -155,6 +155,10 @@ table.res td.tot{font-weight:900;color:var(--gold)}
 .sg .info span{display:block;opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sg .x{border:0;background:transparent;opacity:.55;font-size:16px;padding:8px 10px}
 .keep{font-size:13px;opacity:.75;margin:10px 0 0}
+#gameTitle{font-size:22px;font-weight:900;margin:0 0 10px;word-break:break-word}
+#titleEdit{text-align:left;margin:0 0 12px}
+#titleEdit input{font-weight:800}
+.sg .info .tt{font-size:15px;font-weight:900;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #modeBox{display:flex;flex-direction:column;gap:8px;background:rgba(0,0,0,.18);border-radius:16px;padding:12px}
 .seg{display:flex;background:rgba(0,0,0,.25);border-radius:12px;padding:4px;gap:4px}
 .seg button{flex:1;border:0;border-radius:9px;padding:10px 6px;background:transparent;font-weight:800;font-size:15px}
@@ -213,6 +217,8 @@ table.res td.tot{font-weight:900;color:var(--gold)}
 <section id="lobby" class="screen hidden">
   <div class="wrap">
     <div id="roomBox">
+      <div id="gameTitle"></div>
+      <label id="titleEdit" class="fld hidden">Game name<input id="titleIn" maxlength="30" placeholder="Name this game" autocomplete="off" enterkeyhint="done"></label>
       <div class="lbl">Game code</div>
       <div id="roomCode">----</div>
       <button id="shareBtn" class="btn small">Share invite link</button>
@@ -471,12 +477,13 @@ let TAB_ID=(()=>{try{let t=sessionStorage.getItem('nerts-tab');if(!/^[a-z0-9]{8}
     else if(d.dup&&d.dup===TAB_ID&&d.to===me){TAB_ID=rid(8);try{sessionStorage.setItem('nerts-tab',TAB_ID)}catch(x){}}};
   bc.postMessage({q:TAB_ID,from:me});
 }catch(e){}})();
+function cleanTitle(t){return String(t==null?'':t).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,'').replace(/\s+/g,' ').trim().slice(0,30);}
 function cleanRecord(r){
   if(!r||typeof r!=='object')return null;
   const code=String(r.code||'').toUpperCase();if(!/^[A-Z]{4}$/.test(code))return null;
   const gid=cleanId(r.gid);if(!gid)return null;
   const members=(Array.isArray(r.members)?r.members.slice(0,MAX_PLAYERS):[]).map(m=>({id:cleanId(m&&m.id),name:cleanName(m&&m.name)||'Player',seat:clampInt(m&&m.seat,0,7),bot:['easy','medium','hard'].includes(m&&m.bot)?m.bot:null,score:clampInt(m&&m.score,-99999,99999),wins:clampInt(m&&m.wins,0,9999)})).filter(m=>m.id);
-  return {v:1,gid,code,mode:r.mode==='endless'?'endless':'race',target:TARGETS.includes(+r.target)?+r.target:100,rev:clampInt(r.rev,0,1e9),round:clampInt(r.round,0,1e6),matchOver:!!r.matchOver,
+  return {v:1,gid,code,title:cleanTitle(r.title),mode:r.mode==='endless'?'endless':'race',target:TARGETS.includes(+r.target)?+r.target:100,rev:clampInt(r.rev,0,1e9),round:clampInt(r.round,0,1e6),matchOver:!!r.matchOver,
     winners:(Array.isArray(r.winners)?r.winners.slice(0,MAX_PLAYERS):[]).map(cleanId).filter(Boolean),updatedAt:clampInt(r.updatedAt,0,8.64e15),members};
 }
 function isNewer(a,b){if(!a)return false;if(!b)return true;if(a.rev!==b.rev)return a.rev>b.rev;return a.updatedAt>b.updatedAt;}
@@ -600,6 +607,7 @@ class Host{
     this.players.push(p);return p;
   }
   applyRecord(rec){
+    if(rec.title)this.title=rec.title;
     this.mode=rec.mode;this.target=rec.target;this.rev=rec.rev;this.round=rec.round;this.matchOver=rec.matchOver;this.winners=rec.winners.slice();this.updatedAt=rec.updatedAt;
     for(const m of rec.members){
       let p=this.players.find(x=>x.id===m.id);
@@ -611,7 +619,7 @@ class Host{
   }
   record(){
     if(!this.online||!this.code)return null;
-    return {v:1,gid:this.gid,code:this.code,mode:this.mode,target:this.target,rev:this.rev,round:this.round,matchOver:this.matchOver,winners:this.winners.slice(),updatedAt:this.updatedAt,
+    return {v:1,gid:this.gid,code:this.code,title:this.title||'',mode:this.mode,target:this.target,rev:this.rev,round:this.round,matchOver:this.matchOver,winners:this.winners.slice(),updatedAt:this.updatedAt,
       members:this.players.map(p=>({id:p.id,name:p.name,seat:p.seat,bot:p.kind==='bot'?p.level:null,score:p.score,wins:p.wins}))};
   }
   touch(bump){if(bump)this.rev++;this.updatedAt=Date.now();}
@@ -625,6 +633,7 @@ class Host{
     if(p){p.kind='local';p.connected=true;p.name=name;}
     else{if(this.players.length>=MAX_PLAYERS)throw Object.assign(new Error('full'),{type:'full'});p=this.mkPlayer(DEVICE_KEY,name,'local',null);}
     p.sid=TAB_ID;this.localId=p.id;
+    if(this.online&&!this.title)this.title=cleanTitle(name+(/s$/i.test(name)?"' game":"'s game"));
     p.deliver=m=>{const c=JSON.parse(JSON.stringify(m));queueMicrotask(()=>client.receive(c));};
     client.send=m=>{const c=JSON.parse(JSON.stringify(m));queueMicrotask(()=>this.handle(p.id,c));};
     client.isHost=true;client.host=this;
@@ -648,6 +657,7 @@ class Host{
     this.players=this.players.filter(x=>x!==p);this.touch(p.score!==0||p.wins!==0);this.pushState();
   }
   canChangeMode(){return this.phase==='lobby'&&!this.proposal&&(this.matchOver||this.players.every(p=>p.score===0&&p.wins===0));}
+  setTitle(t){t=cleanTitle(t);if(!t||t===this.title)return;this.title=t;this.touch(true);this.pushState();}
   setMode(mode,target){
     if(!this.canChangeMode())return;
     this.mode=mode==='endless'?'endless':'race';
@@ -668,7 +678,7 @@ class Host{
   }
   snap(){
     const pr=this.proposal;
-    return {phase:this.phase,round:this.round,mode:this.mode,target:this.target,piles:this.piles,players:this.pub(),code:this.code,online:this.online,
+    return {phase:this.phase,round:this.round,title:this.title||'',mode:this.mode,target:this.target,piles:this.piles,players:this.pub(),code:this.code,online:this.online,
       matchOver:this.matchOver,winners:this.winners,canMode:this.canChangeMode(),
       proposal:pr?{by:pr.by,voters:pr.voters,votes:pr.votes}:null,
       results:(this.phase==='results'||this.phase==='over')?this.lastResults:null,game:this.record()};
@@ -855,13 +865,13 @@ function cleanProposal(p){
 
 class Client{
   constructor(){this.me=null;this.players=[];this.piles=[];this.phase='lobby';this.round=0;this.target=100;this.mode='race';this.code=null;this.online=false;this.results=null;this.game=null;this.gameRound=-1;this.q=0;this.pending=new Map();this.goAt=0;this.isHost=false;this.host=null;this.send=()=>{};this.lastMsg=Date.now();
-    this.matchOver=false;this.winners=[];this.canMode=false;this.proposal=null;this.record=null;this.expectGid=null;}
+    this.matchOver=false;this.winners=[];this.canMode=false;this.proposal=null;this.record=null;this.expectGid=null;this.title='';}
   get mine(){return this.players.find(p=>p.id===this.me);}
   nameOf(id){const p=this.players.find(x=>x.id===id);return p?p.name:'Someone';}
   snap(m){
     this.phase=PHASES.has(m.phase)?m.phase:'lobby';this.round=clampInt(m.round,0,1e6);this.target=TARGETS.includes(+m.target)?+m.target:100;this.mode=m.mode==='endless'?'endless':'race';
     this.piles=cleanPiles(m.piles);this.players=cleanPlayers(m.players);this.code=m.code?String(m.code).replace(/[^A-Z]/g,'').slice(0,4):null;
-    this.online=!!m.online;this.results=cleanResults(m.results);
+    this.online=!!m.online;this.results=cleanResults(m.results);this.title=cleanTitle(m.title);
     this.matchOver=!!m.matchOver;this.winners=(Array.isArray(m.winners)?m.winners:[]).map(cleanId).filter(Boolean);this.canMode=!!m.canMode;
     this.proposal=cleanProposal(m.proposal);
     this.record=cleanRecord(m.game);
@@ -1178,6 +1188,7 @@ const UI={
     const c=client;if(!c)return;
     const s=el('div','sheet');s.append(el('h2',null,'Menu'));
     if(c.online&&c.code){
+      if(c.title)s.append(el('p','sub',c.title));
       const r=el('div','menuRow');r.append(el('span',null,'Game code '),el('b',null,c.code));
       const sh=el('button','btn small','Share invite');sh.onclick=()=>shareInvite(c.code);r.append(sh);s.append(r);
     }
@@ -1212,6 +1223,9 @@ const UI={
   lobby(){
     const c=client;if(!c)return;
     $('#roomBox').classList.toggle('hidden',!c.online);$('#roomCode').textContent=c.code||'';
+    $('#gameTitle').textContent=c.isHost?'':(c.title||'');$('#gameTitle').classList.toggle('hidden',c.isHost||!c.title);
+    $('#titleEdit').classList.toggle('hidden',!(c.isHost&&c.online));
+    const ti=$('#titleIn');if(document.activeElement!==ti)ti.value=c.title||'';
     $('#practiceTitle').classList.toggle('hidden',c.online);
     this.modeBox();
     const here=c.players.filter(p=>p.connected).length;
@@ -1243,6 +1257,7 @@ const UI={
       li.append(el('span','cd',r.code));
       const info=el('div','info');
       const top=r.members.slice().sort((a,b)=>b.score-a.score).slice(0,4).map(m=>m.name+' '+m.score).join(' · ');
+      if(r.title)info.append(el('span','tt',r.title));
       info.append(el('b',null,(r.mode==='race'?'First to '+r.target:'Running score')+' · '+fmtDate(r.updatedAt)),el('span',null,top));
       li.append(info);
       const x=el('button','x','✕');x.setAttribute('aria-label','Remove game '+r.code+' from this phone');
@@ -1258,7 +1273,8 @@ const UI={
     const s=el('div','sheet');s.append(el('h2',null,code?'Game paused':'Game over'),el('p','sub',msg));
     if(code){
       s.append(el('p','note','Scores are saved. Anyone who was in the game can reopen it with code '+code+'.'));
-      const b=el('button','btn primary','Reopen game '+code);b.onclick=()=>{this.closeModal();$('#codeIn').value=code;App.enter(code);};s.append(b);
+      const t=(Saved.get(code)||{}).title;
+      const b=el('button','btn primary','Reopen '+(t?'"'+t+'"':'game '+code));b.onclick=()=>{this.closeModal();$('#codeIn').value=code;App.enter(code);};s.append(b);
     }
     const ok=el('button','btn '+(code?'ghost':'primary'),'OK');ok.onclick=()=>this.closeModal();s.append(ok);
     this.openModal(s,'ended');
@@ -1345,7 +1361,8 @@ function myName(){
 }
 function shareInvite(code){
   const url=location.origin+location.pathname+'?room='+code;
-  const text='Join my Nerts game! Game code '+code;
+  const title=client&&client.title;
+  const text='Join my Nerts game'+(title?' "'+title+'"':'')+'! Game code '+code;
   if(navigator.share){navigator.share({title:'Nerts',text,url}).catch(()=>{});return;}
   if(navigator.clipboard){navigator.clipboard.writeText(url).then(()=>toast('Invite link copied'),()=>toast('Game code: '+code));}
   else toast('Game code: '+code);
@@ -1441,6 +1458,9 @@ $('#codeIn').addEventListener('input',e=>{const v=e.target.value.toUpperCase().r
 $('#nameIn').addEventListener('keydown',e=>{if(e.key==='Enter')e.target.blur();});
 $('#startBtn').onclick=()=>{if(App.host)App.host.startRound();};
 for(const b of document.querySelectorAll('[data-bot]'))b.onclick=()=>{if(App.host)App.host.addBot(b.dataset.bot);};
+const saveTitle=()=>{if(App.host)App.host.setTitle($('#titleIn').value);};
+$('#titleIn').addEventListener('change',saveTitle);
+$('#titleIn').addEventListener('keydown',e=>{if(e.key==='Enter')e.target.blur();});
 $('#shareBtn').onclick=()=>{if(client&&client.code)shareInvite(client.code);};
 $('#resetBtn').onclick=()=>{if(client&&confirm('Ask everyone to reset all scores to 0? It only happens if everyone in the game agrees.'))client.propose();};
 $('#leaveLobby').onclick=()=>App.leave();
